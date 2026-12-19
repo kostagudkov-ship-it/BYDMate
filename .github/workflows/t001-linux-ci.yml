@@ -1,0 +1,140 @@
+name: T001 Linux JVM tests 5.1.1 (80539ffb)
+
+on:
+  push:
+    branches: [t001-linux-ci]
+    paths: [.github/workflows/t001-linux-ci.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: AndyShaman/BYDMate
+          ref: 80539ffbe34aa833a92c0c86f3545d2e52b70d40
+          path: bydmate
+          persist-credentials: false
+
+      - name: Verify checkout
+        id: target
+        working-directory: bydmate
+        run: |
+          sha=$(git rev-parse HEAD)
+          test "$sha" = 80539ffbe34aa833a92c0c86f3545d2e52b70d40
+          test -z "$(git status --porcelain)"
+          test "$(uname -s)" = Linux
+          test "$(id -u)" -ne 0
+          mkdir -p "$RUNNER_TEMP/t001"
+          printf 'tested_sha=%s\nos=%s\nrunner=%s\nuid=%s\n' \
+            "$sha" "$(uname -s)" "$RUNNER_OS" "$(id -u)" > "$RUNNER_TEMP/t001/provenance.txt"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: true
+
+      - name: Run six JVM test classes
+        working-directory: bydmate
+        run: |
+          java -version 2>> "$RUNNER_TEMP/t001/provenance.txt"
+          ./gradlew :app:testDebugUnitTest --stacktrace \
+            --tests '*RuleShareTest' --tests '*PendingReportsTest' \
+            --tests '*LogRecorderTest' --tests '*SettingsViewModelTest' \
+            --tests '*GigaAmModelManagerTest' --tests '*BackupManagerRestoreTest'
+
+      - name: Compare all 12 Windows failures
+        if: always() && steps.target.outcome == 'success'
+        working-directory: bydmate
+        run: |
+          python3 - "$RUNNER_TEMP/t001/comparison.tsv" <<'PY'
+          import sys
+          from collections import defaultdict
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          windows_failures = {
+              'RuleShareTest': (
+                  'export leaves no temp file and a failed write leaves nothing importable',
+              ),
+              'BackupManagerRestoreTest': (
+                  'a second restore waits until the first one has swapped its database in',
+                  'restore from file swaps db and applies prefs',
+              ),
+              'LogRecorderTest': (
+                  'a failing end snapshot still leaves a closed file',
+                  'the size limit also closes the file with the end snapshot',
+                  'stop closes the file with the end snapshot after the recorded lines',
+              ),
+              'PendingReportsTest': (
+                  'a saved report reads back whole, owner-only, with no temp file left',
+              ),
+              'SettingsViewModelTest': (
+                  'dumpFids falls back to app external files dir when public folder is unavailable (W6-F4)',
+                  'dumpFids writes into the public Download folder keeping the 3-line header (W6-F4)',
+                  'the diagnostic header text is pinned as a whole',
+              ),
+              'GigaAmModelManagerTest': (
+                  'paths are stable and point at the filesDir asr layout',
+                  'v4 spec downloads into gigaam-v4-ru-en without touching v3 dir',
+              ),
+          }
+
+          cases = defaultdict(list)
+          reports = Path('app/build/test-results/testDebugUnitTest')
+          for report in sorted(reports.glob('TEST-*.xml')):
+              for case in ElementTree.parse(report).iter('testcase'):
+                  class_name = case.attrib['classname'].split('.')[-1]
+                  key = (class_name, case.attrib['name'])
+                  if case.find('failure') is not None or case.find('error') is not None:
+                      cases[key].append('FAILED')
+                  elif any(node.tag.startswith(('flaky', 'rerun')) for node in case):
+                      cases[key].extend(('FAILED', 'PASSED'))
+                  elif case.find('skipped') is not None:
+                      cases[key].append('SKIPPED')
+                  else:
+                      cases[key].append('PASSED')
+
+          rows = ['class\ttest\twindows\tlinux\tlinux_attempts']
+          incomplete = False
+          for class_name, names in windows_failures.items():
+              for name in names:
+                  attempts = cases.get((class_name, name), [])
+                  outcomes = set(attempts)
+                  if {'FAILED', 'PASSED'} <= outcomes:
+                      status = 'FLAKY'
+                  elif 'FAILED' in outcomes:
+                      status = 'FAILED'
+                  elif 'PASSED' in outcomes:
+                      status = 'PASSED'
+                  elif attempts:
+                      status = 'SKIPPED'
+                  else:
+                      status = 'MISSING'
+                  incomplete |= status in {'SKIPPED', 'MISSING'}
+                  rows.append(f'{class_name}\t{name}\tFAILED\t{status}\t{",".join(attempts)}')
+
+          summary = '\n'.join(rows) + '\n'
+          Path(sys.argv[1]).write_text(summary, encoding='utf-8')
+          print(summary, end='')
+          if incomplete:
+              sys.exit('One or more Windows failures were not exercised on Linux')
+          PY
+
+      - name: Upload diagnostics
+        if: always() && steps.target.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: t001-linux-results
+          path: |
+            ${{ runner.temp }}/t001/
+            bydmate/app/build/test-results/testDebugUnitTest/TEST-*.xml
